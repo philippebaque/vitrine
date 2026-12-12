@@ -208,8 +208,10 @@
 
     .card-footer {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
+      gap: 0.5rem 0.75rem;
       font-size: 0.82rem;
       color: var(--text-muted);
       padding-top: 0.85rem;
@@ -220,6 +222,31 @@
       display: flex;
       align-items: center;
       gap: 0.9rem;
+    }
+
+    .footer-right {
+      display: flex;
+      align-items: center;
+      gap: 0.55rem;
+      margin-left: auto;
+    }
+
+    .version-badge {
+      display: inline-flex;
+      align-items: center;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.75rem;
+      font-weight: 600;
+      padding: 0.1rem 0.45rem;
+      border-radius: 999px;
+      background-color: var(--badge-bg);
+      color: var(--badge-text);
+      text-decoration: none;
+      white-space: nowrap;
+    }
+
+    a.version-badge:hover {
+      text-decoration: underline;
     }
 
     .lang-dot {
@@ -303,7 +330,11 @@
       EmacsLisp: "#c065db"
     };
 
+    const CACHE_KEY = "vitrine_github_cache_v1";
+    const CACHE_TTL_MS = 10 * 60 * 1000;
+
     let allRepos = [];
+    const repoVersions = new Map();
 
     function escapeHtml(str) {
       if (!str) return "";
@@ -324,12 +355,116 @@
       }).format(new Date(isoString));
     }
 
+    function formatVersion(tag) {
+      const clean = (tag || "").trim();
+      if (!clean) return "";
+      return /^\d/.test(clean) ? `v${clean}` : clean;
+    }
+
     function isFeatured(repoName) {
       return CONFIG.featuredRepos.some((name) => name.toLowerCase() === repoName.toLowerCase());
     }
 
+    function applyUserProfile(user) {
+      if (!user) return;
+      if (user.avatar_url) {
+        const avatar = document.getElementById("avatar");
+        avatar.src = user.avatar_url;
+        avatar.hidden = false;
+      }
+      if (user.name) document.getElementById("display-name").textContent = user.name;
+      if (user.bio) document.getElementById("bio").textContent = user.bio;
+    }
+
+    function readCache() {
+      try {
+        const raw = localStorage.getItem(CACHE_KEY);
+        return raw ? JSON.parse(raw) : null;
+      } catch {
+        return null;
+      }
+    }
+
+    function writeCache(user, repos) {
+      try {
+        localStorage.setItem(CACHE_KEY, JSON.stringify({
+          timestamp: Date.now(),
+          user,
+          repos,
+          versions: Object.fromEntries(repoVersions)
+        }));
+      } catch {
+        // Ignore storage errors (private browsing or quota exceeded)
+      }
+    }
+
+    async function fetchRepoVersion(repo) {
+      const base = `https://api.github.com/repos/${CONFIG.username}/${encodeURIComponent(repo.name)}`;
+      try {
+        const releaseRes = await fetch(`${base}/releases/latest`);
+        if (releaseRes.ok) {
+          const release = await releaseRes.json();
+          const tag = formatVersion(release.tag_name);
+          if (tag) {
+            return {
+              tag,
+              url: release.html_url || `${repo.html_url}/releases`
+            };
+          }
+        } else if (releaseRes.status === 404) {
+          const tagRes = await fetch(`${base}/tags?per_page=1`);
+          if (tagRes.ok) {
+            const tags = await tagRes.json();
+            if (Array.isArray(tags) && tags.length > 0) {
+              const tag = formatVersion(tags[0].name);
+              if (tag) {
+                return {
+                  tag,
+                  url: `${repo.html_url}/releases/tag/${encodeURIComponent(tags[0].name)}`
+                };
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore per-repo version errors so remaining cards still render
+      }
+      return null;
+    }
+
+    async function loadRepoVersions(repos) {
+      const results = await Promise.all(
+        repos.map(async (repo) => [repo.name, await fetchRepoVersion(repo)])
+      );
+      for (const [name, versionInfo] of results) {
+        if (versionInfo) {
+          repoVersions.set(name, versionInfo);
+        } else {
+          repoVersions.delete(name);
+        }
+      }
+    }
+
+    function hydrateFromCache(cached) {
+      applyUserProfile(cached.user);
+      allRepos = cached.repos;
+      repoVersions.clear();
+      if (cached.versions) {
+        for (const [name, info] of Object.entries(cached.versions)) {
+          if (info) repoVersions.set(name, info);
+        }
+      }
+      renderRepos();
+    }
+
     async function loadGitHubData() {
       const container = document.getElementById("repos-container");
+      const cached = readCache();
+
+      if (cached && Array.isArray(cached.repos) && Date.now() - cached.timestamp < CACHE_TTL_MS) {
+        hydrateFromCache(cached);
+        return;
+      }
 
       try {
         const [userRes, reposRes] = await Promise.all([
@@ -339,15 +474,10 @@
 
         if (!reposRes.ok) throw new Error(`Erreur API GitHub (${reposRes.status})`);
 
+        let user = null;
         if (userRes.ok) {
-          const user = await userRes.json();
-          if (user.avatar_url) {
-            const avatar = document.getElementById("avatar");
-            avatar.src = user.avatar_url;
-            avatar.hidden = false;
-          }
-          if (user.name) document.getElementById("display-name").textContent = user.name;
-          if (user.bio) document.getElementById("bio").textContent = user.bio;
+          user = await userRes.json();
+          applyUserProfile(user);
         }
 
         const rawRepos = await reposRes.json();
@@ -358,7 +488,15 @@
         });
 
         renderRepos();
+
+        await loadRepoVersions(allRepos);
+        renderRepos();
+        writeCache(user, allRepos);
       } catch (err) {
+        if (cached && Array.isArray(cached.repos)) {
+          hydrateFromCache(cached);
+          return;
+        }
         container.innerHTML = `<p class="status">Impossible de charger les projets pour le moment (${escapeHtml(err.message)}). <a href="https://github.com/${CONFIG.username}">Accéder directement à GitHub</a>.</p>`;
       }
     }
@@ -396,6 +534,10 @@
         const lang = repo.language || "Autre";
         const color = LANG_COLORS[lang.replace(/\s+/g, "")] || "var(--accent)";
         const targetUrl = repo.homepage && repo.homepage.trim() !== "" ? repo.homepage : repo.html_url;
+        const versionInfo = repoVersions.get(repo.name);
+        const versionHtml = versionInfo
+          ? `<a class="version-badge" href="${escapeHtml(versionInfo.url)}" target="_blank" rel="noopener" title="Dernière version publiée">${escapeHtml(versionInfo.tag)}</a>`
+          : "";
 
         return `
           <article class="card">
@@ -415,7 +557,10 @@
                 <span><span class="lang-dot" style="background-color: ${color};"></span>${escapeHtml(lang)}</span>
                 ${repo.stargazers_count > 0 ? `<span>★ ${repo.stargazers_count}</span>` : ""}
               </div>
-              <span>Màj ${formatDate(repo.pushed_at)}</span>
+              <div class="footer-right">
+                ${versionHtml}
+                <span>Màj ${formatDate(repo.pushed_at)}</span>
+              </div>
             </div>
           </article>
         `;
